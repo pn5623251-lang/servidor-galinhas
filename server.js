@@ -5,7 +5,7 @@ const PORTA = process.env.PORT || 8080;
 const MAX_JOGADORES = 4;
 const TEMPO_VOLTAR_MS = 20000;
 
-const salas = {}; // codigo -> { jogadores: Map(id -> {ws, nome, token, timer}), proximoId }
+const salas = {}; // codigo -> { jogadores: Map, proximoId, anfitriao, emPartida }
 
 const servidor = http.createServer((req, res) => {
   res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
@@ -18,13 +18,9 @@ function enviar(ws, obj) {
 }
 
 function gerarCodigo() {
-  const letras = "ABCDEFGHJKLMNPQRSTUVWXYZ";
   let codigo;
   do {
-    codigo = "";
-    for (let i = 0; i < 4; i++) {
-      codigo += letras[Math.floor(Math.random() * letras.length)];
-    }
+    codigo = String(Math.floor(Math.random() * 1000000)).padStart(6, "0");
   } while (salas[codigo]);
   return codigo;
 }
@@ -39,15 +35,23 @@ function remover(codigo, id) {
   const j = sala.jogadores.get(id);
   if (j && j.timer) clearTimeout(j.timer);
   sala.jogadores.delete(id);
-  if (id === 1) {
-    for (const outro of sala.jogadores.values()) {
-      if (outro.timer) clearTimeout(outro.timer);
-      enviar(outro.ws, { t: "fechada" });
-    }
+
+  // Ninguém sobrou: fecha a sala.
+  if (sala.jogadores.size === 0) {
     delete salas[codigo];
-  } else {
+    return;
+  }
+
+  for (const outro of sala.jogadores.values()) {
+    enviar(outro.ws, { t: "saiu", id });
+  }
+
+  // Anfitrião saiu: o jogador de menor id assume.
+  if (id === sala.anfitriao) {
+    const novo = Math.min(...sala.jogadores.keys());
+    sala.anfitriao = novo;
     for (const outro of sala.jogadores.values()) {
-      enviar(outro.ws, { t: "saiu", id });
+      enviar(outro.ws, { t: "anfitriao", id: novo });
     }
   }
 }
@@ -84,7 +88,12 @@ wss.on("connection", (ws) => {
       const codigo = gerarCodigo();
       const token = gerarToken();
       const nome = String(m.nome || "Jogador").slice(0, 20);
-      salas[codigo] = { jogadores: new Map(), proximoId: 2 };
+      salas[codigo] = {
+        jogadores: new Map(),
+        proximoId: 2,
+        anfitriao: 1,
+        emPartida: false,
+      };
       salas[codigo].jogadores.set(1, { ws, nome, token, timer: null });
       ws.codigo = codigo;
       ws.id = 1;
@@ -97,6 +106,10 @@ wss.on("connection", (ws) => {
       const sala = salas[codigo];
       if (!sala) {
         enviar(ws, { t: "erro", msg: "Sala não encontrada." });
+        return;
+      }
+      if (sala.emPartida) {
+        enviar(ws, { t: "erro", msg: "Partida em andamento." });
         return;
       }
       if (sala.jogadores.size >= MAX_JOGADORES) {
@@ -129,7 +142,7 @@ wss.on("connection", (ws) => {
       j.ws = ws;
       ws.codigo = codigo;
       ws.id = m.id;
-      enviar(ws, { t: "voltou" });
+      enviar(ws, { t: "voltou", anfitriao: sala.anfitriao });
       return;
     }
 
@@ -142,6 +155,10 @@ wss.on("connection", (ws) => {
     if (m.t === "msg") {
       const sala = salas[ws.codigo];
       if (!sala) return;
+      // Anfitrião iniciou a partida: bloqueia novas entradas.
+      if (m.d && m.d.k === "comecar" && ws.id === sala.anfitriao) {
+        sala.emPartida = true;
+      }
       const saida = { t: "msg", de: ws.id, d: m.d };
       if (!m.para) {
         for (const [outroId, outro] of sala.jogadores) {
