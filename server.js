@@ -5,9 +5,20 @@ const PORTA = process.env.PORT || 8080;
 const MAX_JOGADORES = 4;
 const TEMPO_VOLTAR_MS = 20000;
 
+const VERSAO_MINIMA = "1.0.0";
+const LINK_DOWNLOAD = "https://exemplo.com/jogo.apk";
+
 const salas = {}; // codigo -> { jogadores: Map, proximoId, anfitriao, emPartida }
 
 const servidor = http.createServer((req, res) => {
+  if (req.url === "/versao") {
+    res.writeHead(200, {
+      "Content-Type": "application/json; charset=utf-8",
+      "Access-Control-Allow-Origin": "*",
+    });
+    res.end(JSON.stringify({ minima: VERSAO_MINIMA, link: LINK_DOWNLOAD }));
+    return;
+  }
   res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
   res.end("Servidor Fuga das Galinhas no ar");
 });
