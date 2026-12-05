@@ -1,7 +1,9 @@
 
 const http = require("http");
 const crypto = require("crypto");
+const fs = require("fs");
 const { WebSocketServer } = require("ws");
+const admin = require("firebase-admin");
 
 const PORTA = process.env.PORT || 8080;
 const MAX_JOGADORES = 4;
@@ -10,24 +12,175 @@ const TEMPO_VOLTAR_MS = 20000;
 const VERSAO_MINIMA = "1.0.0";
 const LINK_DOWNLOAD = "https://exemplo.com/jogo.apk";
 
+const CAMINHO_FIREBASE =
+  "/etc/secrets/firebase-service-account.json";
+
+// Inicialização segura do Firebase Admin
+const serviceAccount = JSON.parse(
+  fs.readFileSync(CAMINHO_FIREBASE, "utf8")
+);
+
+admin.initializeApp({
+  credential: admin.credential.cert(serviceAccount)
+});
+
+const db = admin.firestore();
 const salas = {};
 
-const servidor = http.createServer((req, res) => {
-  if (req.url === "/versao") {
-    res.writeHead(200, {
-      "Content-Type": "application/json; charset=utf-8",
-      "Access-Control-Allow-Origin": "*",
+// Gera ou recupera o ID WX permanente
+async function obterOuCriarIdWx(uid) {
+  const contaRef = db.collection("contas").doc(uid);
+
+  for (let tentativa = 0; tentativa < 20; tentativa++) {
+    const idWx = String(
+      crypto.randomInt(100000000000, 1000000000000)
+    );
+
+    const idRef = db.collection("ids_wx").doc(idWx);
+
+    const resultado = await db.runTransaction(async (tx) => {
+      const contaSnap = await tx.get(contaRef);
+
+      if (contaSnap.exists) {
+        const existente = contaSnap.get("id_wx");
+
+        if (
+          typeof existente === "string" &&
+          /^\d{12}$/.test(existente)
+        ) {
+          return existente;
+        }
+      }
+
+      const idSnap = await tx.get(idRef);
+
+      if (idSnap.exists) {
+        return null;
+      }
+
+      tx.set(contaRef, {
+        id_wx: idWx,
+        created_at: admin.firestore.FieldValue.serverTimestamp()
+      }, { merge: true });
+
+      tx.create(idRef, {
+        uid: uid,
+        created_at: admin.firestore.FieldValue.serverTimestamp()
+      });
+
+      return idWx;
     });
+
+    if (resultado) {
+      return resultado;
+    }
+  }
+
+  throw new Error("Não foi possível reservar um ID WX.");
+}
+
+// Servidor HTTP
+const servidor = http.createServer(async (req, res) => {
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader(
+    "Access-Control-Allow-Headers",
+    "Authorization, Content-Type"
+  );
+  res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+
+  if (req.method === "OPTIONS") {
+    res.writeHead(204);
+    res.end();
+    return;
+  }
+
+  const caminho = req.url.split("?")[0];
+
+  if (caminho === "/versao" && req.method === "GET") {
+    res.writeHead(200, {
+      "Content-Type": "application/json; charset=utf-8"
+    });
+
     res.end(JSON.stringify({
       minima: VERSAO_MINIMA,
       link: LINK_DOWNLOAD
     }));
+
+    return;
+  }
+
+  if (caminho === "/auth/id-wx") {
+    if (req.method !== "POST") {
+      res.writeHead(405, {
+        "Content-Type": "application/json"
+      });
+      res.end(JSON.stringify({
+        erro: "Método não permitido."
+      }));
+      return;
+    }
+
+    req.resume();
+
+    const authorization = req.headers.authorization || "";
+    const correspondencia = authorization.match(/^Bearer (.+)$/i);
+
+    if (!correspondencia) {
+      res.writeHead(401, {
+        "Content-Type": "application/json"
+      });
+      res.end(JSON.stringify({
+        erro: "Token de autenticação ausente."
+      }));
+      return;
+    }
+
+    let decodedToken;
+
+    try {
+      decodedToken = await admin.auth().verifyIdToken(
+        correspondencia[1]
+      );
+    } catch (erro) {
+      res.writeHead(401, {
+        "Content-Type": "application/json"
+      });
+      res.end(JSON.stringify({
+        erro: "Token inválido ou expirado."
+      }));
+      return;
+    }
+
+    try {
+      const idWx = await obterOuCriarIdWx(decodedToken.uid);
+
+      res.writeHead(200, {
+        "Content-Type": "application/json; charset=utf-8"
+      });
+
+      res.end(JSON.stringify({
+        id_wx: idWx
+      }));
+
+    } catch (erro) {
+      console.error("Erro ao gerar ID WX:", erro.message);
+
+      res.writeHead(500, {
+        "Content-Type": "application/json"
+      });
+
+      res.end(JSON.stringify({
+        erro: "Não foi possível obter o ID WX."
+      }));
+    }
+
     return;
   }
 
   res.writeHead(200, {
     "Content-Type": "text/plain; charset=utf-8"
   });
+
   res.end("Servidor Fuga das Galinhas no ar");
 });
 
@@ -60,6 +213,7 @@ function remover(codigo, id) {
   if (!sala) return;
 
   const jogador = sala.jogadores.get(id);
+
   if (jogador && jogador.timer) {
     clearTimeout(jogador.timer);
   }
@@ -134,7 +288,7 @@ wss.on("connection", (ws) => {
         jogadores: new Map(),
         proximoId: 2,
         anfitriao: 1,
-        emPartida: false,
+        emPartida: false
       };
 
       salas[codigo].jogadores.set(1, {
@@ -222,6 +376,7 @@ wss.on("connection", (ws) => {
     if (m.t === "voltar") {
       const codigo = String(m.codigo || "");
       const sala = salas[codigo];
+
       const jogador = sala
         ? sala.jogadores.get(Number(m.id))
         : null;
@@ -252,7 +407,6 @@ wss.on("connection", (ws) => {
         anfitriao: sala.anfitriao
       });
 
-      // Envia a lista atualizada para o jogador reconectado.
       const lista = {};
 
       for (const [id, outro] of sala.jogadores) {
@@ -273,7 +427,6 @@ wss.on("connection", (ws) => {
 
     if (m.t === "sair") {
       const sala = salas[ws.codigo];
-
       if (!sala) return;
 
       const jogador = sala.jogadores.get(ws.id);
@@ -296,7 +449,6 @@ wss.on("connection", (ws) => {
 
       const jogador = sala.jogadores.get(ws.id);
 
-      // Impede que uma conexão antiga continue enviando mensagens.
       if (!jogador || jogador.ws !== ws) return;
 
       if (
